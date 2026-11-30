@@ -1,14 +1,52 @@
 import React, { useState, useEffect } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { queueService, SERVICES, STATUS, SERVICE_PREFIXES } from './services/queueService';
-import { 
-  Users, Ticket, Monitor, Shield, LogOut, RefreshCw, Download, 
-  ArrowRight, CheckCircle, AlertCircle, Clock, Volume2, UserCheck, 
-  FileText, Database, Radio
+import { queueService, SERVICES, STATUS, SERVICE_PREFIXES, COUNTERS, getCounter } from './services/queueService';
+import { normalizeTicketNumber, maskName } from './services/scheduler';
+import {
+  Ticket, Monitor, Shield, LogOut, RefreshCw, Download,
+  CheckCircle, Clock, Volume2, UserCheck
 } from 'lucide-react';
 
+// Demo passwords only. Real authentication needs a backend (see README).
+const STAFF_PASSWORDS = { loket1: 'loket123', loket2: 'loket234', loket3: 'loket345' };
+
+// Hash routes, so every screen has its own link and works on any static host:
+// #/  #/status  #/status/A-001  #/tv  #/login  #/loket  #/admin
+const ROUTE_TO_VIEW = { '': 'kiosk', status: 'tracking', tv: 'tv', login: 'login', loket: 'staff', admin: 'admin' };
+const VIEW_TO_ROUTE = Object.fromEntries(Object.entries(ROUTE_TO_VIEW).map(([route, v]) => [v, route]));
+
+function parseHash(hash) {
+  const parts = String(hash || '').replace(/^#\/?/, '').split('/').filter(Boolean);
+  let nomor = '';
+  try {
+    nomor = parts[1] ? normalizeTicketNumber(decodeURIComponent(parts[1])) : '';
+  } catch {
+    nomor = '';
+  }
+  const view = ROUTE_TO_VIEW[parts[0] || ''] || 'kiosk';
+  return { view, nomor: view === 'tracking' ? nomor : '' };
+}
+
+function buildHash(view, nomor = '') {
+  const route = VIEW_TO_ROUTE[view] ?? '';
+  return `#/${route}${route === 'status' && nomor ? '/' + encodeURIComponent(nomor) : ''}`;
+}
+
+// Full link to a ticket's live status page, used in the QR code.
+function statusUrl(nomor) {
+  const { origin, pathname } = window.location;
+  return `${origin}${pathname}${buildHash('tracking', nomor)}`;
+}
+
+// Waiting tickets of the same service that were registered before this one.
+function peopleAhead(tickets, ticket) {
+  return tickets.filter(
+    t => t.layanan === ticket.layanan && t.status === STATUS.MENUNGGU && t.seq < ticket.seq
+  ).length;
+}
+
 export default function App() {
-  const [view, setView] = useState('kiosk');
+  const [route, setRoute] = useState(() => parseHash(window.location.hash));
   const [queueData, setQueueData] = useState(queueService.getQueue());
   const [auth, setAuth] = useState(() => {
     try {
@@ -22,14 +60,50 @@ export default function App() {
   const [ticketForm, setTicketForm] = useState({ nama: '', layanan: 'Umum', prioritas: 'Normal' });
   const [lastTicket, setLastTicket] = useState(null);
 
-  const [trackNo, setTrackNo] = useState('');
-  const [trackResult, setTrackResult] = useState(null);
+  const [trackNo, setTrackNo] = useState(route.nomor);
+  const [lastTracked, setLastTracked] = useState(route.nomor);
 
-  const [loginForm, setLoginForm] = useState({ username: '', password: '', role: 'petugas', loket: 'Loket 1' });
+  const [loginForm, setLoginForm] = useState({ username: '', password: '', role: 'petugas', loket: COUNTERS[0].name });
 
-  const [activeCounter, setActiveCounter] = useState('Loket 1');
+  // The counter always comes from the saved session, so a refresh can never
+  // switch a Loket 3 officer to Loket 1.
+  const activeCounter = auth && auth.role === 'petugas' ? auth.loket : null;
   const [currentTime, setCurrentTime] = useState(new Date());
-  const [activeService, setActiveService] = useState('Umum');
+  const [activeService, setActiveService] = useState(
+    () => (auth && getCounter(auth.loket)?.service) || SERVICES[0]
+  );
+
+  const navigate = (nextView, nomor = '') => {
+    const hash = buildHash(nextView, nomor);
+    if (window.location.hash !== hash) window.location.hash = hash;
+    setRoute(parseHash(hash));
+  };
+  const setView = (nextView) => navigate(nextView, nextView === 'tracking' ? lastTracked : '');
+
+  useEffect(() => {
+    const handleHashChange = () => setRoute(parseHash(window.location.hash));
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (route.nomor) {
+      setTrackNo(route.nomor);
+      setLastTracked(route.nomor);
+    }
+  }, [route.nomor]);
+
+  // Protected screens fall back to the login form; a signed-in user on the
+  // login screen goes straight to their own panel.
+  let view = route.view;
+  if (view === 'staff' && !(auth && auth.role === 'petugas')) view = 'login';
+  if (view === 'admin' && !(auth && auth.role === 'admin')) view = 'login';
+  if (view === 'login' && auth) view = auth.role === 'admin' ? 'admin' : 'staff';
+
+  // Looked up again on every render, so the status page updates live.
+  const trackResult = route.view === 'tracking' && route.nomor
+    ? queueData.tickets.find(t => t.nomor.toUpperCase() === route.nomor || t.id.toUpperCase() === route.nomor) || 'not_found'
+    : null;
 
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
@@ -100,48 +174,63 @@ export default function App() {
 
   const handleTrack = (e) => {
     e.preventDefault();
-    const query = trackNo.trim().toUpperCase();
-    const found = queueData.tickets.find(t => t.nomor.toUpperCase() === query || t.id === query);
-    setTrackResult(found || 'not_found');
+    const nomor = normalizeTicketNumber(trackNo);
+    if (!nomor) return;
+    setTrackNo(nomor);
+    navigate('tracking', nomor);
   };
 
   const handleLogin = (e) => {
     e.preventDefault();
-    const { username, password, role, loket } = loginForm;
-    let isValid = false;
+    const { role, loket, password } = loginForm;
+    const username = loginForm.username.trim();
 
-    if (role === 'admin' && username === 'admin' && password === 'admin123') {
-      isValid = true;
-    } else if (role === 'petugas') {
-      if (username === 'loket1' && password === 'loket123') isValid = true;
-      if (username === 'loket2' && password === 'loket234') isValid = true;
-      if (username === 'loket3' && password === 'loket345') isValid = true;
-    }
-
-    if (isValid) {
-      const authObj = { username, role, loket: role === 'petugas' ? loket : 'Admin Panel' };
-      setAuth(authObj);
-      localStorage.setItem('antrekuy_auth', JSON.stringify(authObj));
-      if (role === 'admin') setView('admin');
-      else {
-        setActiveCounter(loket);
-        if (loket === 'Loket 1') setActiveService('Umum');
-        else if (loket === 'Loket 2') setActiveService('Administrasi');
-        else setActiveService('Keuangan');
-        setView('staff');
+    if (role === 'admin') {
+      if (username !== 'admin' || password !== 'admin123') {
+        alert('Autentikasi Gagal: Username atau Password salah.');
+        return;
       }
     } else {
-      alert('Autentikasi Gagal: Username atau Password salah.');
+      if (!STAFF_PASSWORDS[username] || STAFF_PASSWORDS[username] !== password) {
+        alert('Autentikasi Gagal: Username atau Password salah.');
+        return;
+      }
+      const counter = getCounter(loket);
+      if (!counter || counter.username !== username) {
+        const ownCounter = COUNTERS.find(c => c.username === username);
+        alert(`Akun ${username} hanya dapat masuk ke ${ownCounter ? ownCounter.name : 'loketnya sendiri'}.`);
+        return;
+      }
+    }
+
+    const authObj = { username, role, loket: role === 'petugas' ? loket : 'Admin Panel' };
+    setAuth(authObj);
+    try {
+      localStorage.setItem('antrekuy_auth', JSON.stringify(authObj));
+    } catch (err) {
+      console.warn('Failed to save session', err);
+    }
+    setLoginForm({ ...loginForm, username: '', password: '' });
+    if (role === 'admin') {
+      navigate('admin');
+    } else {
+      setActiveService(getCounter(loket)?.service || SERVICES[0]);
+      navigate('staff');
     }
   };
 
   const handleLogout = () => {
     setAuth(null);
-    localStorage.removeItem('antrekuy_auth');
-    setView('kiosk');
+    try {
+      localStorage.removeItem('antrekuy_auth');
+    } catch (err) {
+      console.warn('Failed to clear session', err);
+    }
+    navigate('kiosk');
   };
 
   const handleCallNext = () => {
+    if (!activeCounter) return;
     const res = queueService.callNext(activeCounter, activeService);
     if (res.success) {
       setQueueData(queueService.getQueue());
@@ -203,7 +292,7 @@ export default function App() {
             <Monitor size={16} /> Layar TV
           </button>
           {auth ? (
-            <button className={`tab-btn active`} onClick={() => setView(auth.role === 'admin' ? 'admin' : 'staff')}>
+            <button className={`tab-btn ${view === 'staff' || view === 'admin' ? 'active' : ''}`} onClick={() => setView(auth.role === 'admin' ? 'admin' : 'staff')}>
               <Shield size={16} /> {auth.loket || 'Admin'}
             </button>
           ) : (
@@ -283,25 +372,28 @@ export default function App() {
                     <div style={{display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 13}}>
                       <span style={{color: 'var(--text-muted)'}}>Antrian di depan Anda:</span>
                       <strong style={{fontFamily: 'var(--font-mono)'}}>
-                        {Math.max(0, queueData.tickets.filter(t => t.layanan === lastTicket.layanan && t.status === STATUS.MENUNGGU && t.seq < lastTicket.seq).length)} orang
+                        {peopleAhead(queueData.tickets, lastTicket)} orang
                       </strong>
                     </div>
                     <div style={{display: 'flex', justifyContent: 'space-between', fontSize: 13}}>
                       <span style={{color: 'var(--text-muted)'}}>Estimasi waktu tunggu:</span>
                       <strong style={{fontFamily: 'var(--font-mono)'}}>
-                        ~{Math.max(2, queueData.tickets.filter(t => t.layanan === lastTicket.layanan && t.status === STATUS.MENUNGGU && t.seq < lastTicket.seq).length * 4)} menit
+                        ~{Math.max(2, peopleAhead(queueData.tickets, lastTicket) * 4)} menit
                       </strong>
                     </div>
                   </div>
 
                   <div style={{margin: '0 auto 20px'}}>
-                    <QRCodeSVG value={lastTicket.nomor} size={128} level="H" />
+                    <QRCodeSVG value={statusUrl(lastTicket.nomor)} size={144} level="M" />
+                    <div style={{fontSize: 12, color: 'var(--text-muted)', marginTop: 8}}>
+                      Pindai QR untuk membuka status tiket Anda
+                    </div>
                   </div>
                   <div style={{display: 'flex', gap: 12}}>
                     <button className="btn btn-outline btn-block" onClick={() => setLastTicket(null)}>
                       Ambil Tiket Baru
                     </button>
-                    <button className="btn btn-primary btn-block" onClick={() => { setTrackNo(lastTicket.nomor); setView('tracking'); }}>
+                    <button className="btn btn-primary btn-block" onClick={() => navigate('tracking', lastTicket.nomor)}>
                       Cek Status Live
                     </button>
                   </div>
@@ -356,7 +448,7 @@ export default function App() {
                   <div style={{display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, fontSize: 13, borderTop: '1px solid var(--border)', paddingTop: 12}}>
                     <div>
                       <span style={{color: 'var(--text-muted)'}}>Nama:</span>
-                      <div><strong>{trackResult.nama}</strong></div>
+                      <div><strong>{maskName(trackResult.nama)}</strong></div>
                     </div>
                     <div>
                       <span style={{color: 'var(--text-muted)'}}>Layanan:</span>
@@ -371,6 +463,17 @@ export default function App() {
                       <div><strong>{trackResult.loket || 'Belum ditentukan'}</strong></div>
                     </div>
                   </div>
+
+                  {trackResult.status === STATUS.MENUNGGU && (
+                    <div style={{marginTop: 12, fontSize: 13, borderTop: '1px solid var(--border)', paddingTop: 12}}>
+                      Antrian di depan Anda: <strong style={{fontFamily: 'var(--font-mono)'}}>{peopleAhead(queueData.tickets, trackResult)} orang</strong>
+                    </div>
+                  )}
+                  {trackResult.status === STATUS.DILAYANI && (
+                    <div style={{marginTop: 12, fontSize: 14, fontWeight: 600, borderTop: '1px solid var(--border)', paddingTop: 12}}>
+                      Giliran Anda! Silakan menuju {trackResult.loket}.
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -404,9 +507,9 @@ export default function App() {
                       value={loginForm.loket}
                       onChange={e => setLoginForm({...loginForm, loket: e.target.value})}
                     >
-                      <option value="Loket 1">Loket 1 (Layanan Umum)</option>
-                      <option value="Loket 2">Loket 2 (Layanan Administrasi)</option>
-                      <option value="Loket 3">Loket 3 (Layanan Keuangan)</option>
+                      {COUNTERS.map(c => (
+                        <option key={c.name} value={c.name}>{c.name} (Layanan {c.service})</option>
+                      ))}
                     </select>
                   </div>
                 )}
@@ -590,7 +693,7 @@ export default function App() {
                       {currentTicket ? `#${currentTicket.nomor}` : '---'}
                     </div>
                     <div style={{fontSize: 16, fontWeight: 600, color: '#e2e8f0', minHeight: 24}}>
-                      {currentTicket ? currentTicket.nama : 'Kosong'}
+                      {currentTicket ? maskName(currentTicket.nama) : 'Kosong'}
                     </div>
                   </div>
                 );

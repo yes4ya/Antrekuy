@@ -1,4 +1,4 @@
-# AntrianOnline
+# Antrekuy
 
 A web-based digital queue management system designed for small businesses and clinics to eliminate physical waiting lines.
 

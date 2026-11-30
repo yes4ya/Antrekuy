@@ -1,6 +1,8 @@
 // Queue Service Layer - Anti-Slop Utilitarian Architecture
 // Handles localStorage persistence, BroadcastChannel real-time sync, 2:1 priority scheduling, and queue operations.
 
+import { pickNextTicket, csvCell } from './scheduler.js';
+
 const STORAGE_KEY = 'antrekuy_queue_data_v2';
 const CHANNEL_NAME = 'antrekuy_sync_channel';
 
@@ -12,6 +14,15 @@ export const SERVICE_PREFIXES = {
   Keuangan: 'C',
   Akademik: 'D'
 };
+
+// Counters (loket), their default service, and the staff account that runs each one.
+export const COUNTERS = [
+  { name: 'Loket 1', service: 'Umum', username: 'loket1' },
+  { name: 'Loket 2', service: 'Administrasi', username: 'loket2' },
+  { name: 'Loket 3', service: 'Keuangan', username: 'loket3' }
+];
+
+export const getCounter = (name) => COUNTERS.find(c => c.name === name) || null;
 
 export const STATUS = {
   MENUNGGU: 'Menunggu',
@@ -59,11 +70,9 @@ export const queueService = {
   getInitialData() {
     const initial = {
       tickets: [],
-      counterStatus: {
-        'Loket 1': { current: null, service: 'Umum', status: 'idle' },
-        'Loket 2': { current: null, service: 'Administrasi', status: 'idle' },
-        'Loket 3': { current: null, service: 'Keuangan', status: 'idle' }
-      },
+      counterStatus: Object.fromEntries(
+        COUNTERS.map(c => [c.name, { current: null, service: c.service, status: 'idle' }])
+      ),
       stats: {
         lastReset: new Date().toISOString()
       }
@@ -102,34 +111,15 @@ export const queueService = {
     return newTicket;
   },
 
-  // 2:1 Priority Scheduler Algorithm:
-  // Calls max 2 Priority tickets, then 1 Normal ticket if available, preventing starvation.
+  // 2:1 Priority Scheduler Algorithm (see scheduler.js):
+  // Calls at most 2 Priority tickets in a row, then 1 Normal ticket if one is waiting,
+  // so Normal tickets never starve.
   callNext(counterName, serviceType) {
     const data = this.getQueue();
-    const waitingTickets = data.tickets.filter(
-      t => t.status === STATUS.MENUNGGU && t.layanan === serviceType
-    );
+    const selectedTicket = pickNextTicket(data.tickets, serviceType, STATUS.MENUNGGU);
 
-    if (waitingTickets.length === 0) {
+    if (!selectedTicket) {
       return { success: false, message: 'Tidak ada antrian menunggu untuk layanan ini.' };
-    }
-
-    // Check recent call history for this service to enforce 2:1 ratio
-    const serviceHistory = data.tickets
-      .filter(t => t.layanan === serviceType && (t.status === STATUS.DILAYANI || t.status === STATUS.SELESAI))
-      .sort((a, b) => new Date(b.calledAt || 0) - new Date(a.calledAt || 0));
-
-    let recentCalls = serviceHistory.slice(0, 3);
-    let priorityCountInRecent = recentCalls.filter(t => t.prioritas === 'Prioritas').length;
-
-    let selectedTicket = null;
-
-    // If last 2 calls were Priority, force pick Normal if available
-    if (priorityCountInRecent >= 2) {
-      selectedTicket = waitingTickets.find(t => t.prioritas === 'Normal') || waitingTickets[0];
-    } else {
-      // Prioritize Priority tickets first
-      selectedTicket = waitingTickets.find(t => t.prioritas === 'Prioritas') || waitingTickets[0];
     }
 
     // Update old ticket on this counter if still active
@@ -146,6 +136,8 @@ export const queueService = {
     selectedTicket.status = STATUS.DILAYANI;
     selectedTicket.loket = counterName;
     selectedTicket.calledAt = new Date().toISOString();
+    data.callSeq = (data.callSeq || 0) + 1;
+    selectedTicket.callSeq = data.callSeq;
 
     data.counterStatus[counterName] = {
       current: selectedTicket.id,
@@ -262,7 +254,7 @@ export const queueService = {
     const rows = data.tickets.map(t => [
       t.id,
       t.nomor,
-      `"${t.nama.replace(/"/g, '""')}"`,
+      t.nama,
       t.layanan,
       t.prioritas,
       t.status,
@@ -271,8 +263,9 @@ export const queueService = {
       t.calledAt || '-'
     ]);
 
-    const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const csvContent = [headers, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n');
+    // BOM so Excel reads the file as UTF-8.
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
